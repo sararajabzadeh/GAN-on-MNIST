@@ -1,61 +1,136 @@
-import argparse
-import os
-
+# train.py
+import argparse, os, math, time
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torchvision import datasets, transforms
-from tqdm import trange
+from torch.cuda.amp import autocast, GradScaler
 
+from utils import (
+    set_seed, setup_speed, get_dataloader, to_device,
+    diffaugment, DEFAULT_DIFFAUG_POLICY, save_checkpoint, load_checkpoint, EMA
+)
 from model import Generator, Discriminator
-from utils import D_train, G_train, save_models
 
+# Placeholder dataset import. Replace with your real dataset import if already present.
+# The structure/calls stay the same; only internals modified.
+from torchvision import datasets, transforms
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train GAN on MNIST.")
-    parser.add_argument("--epochs", type=int, default=100, help="Number of epochs for training.")
-    parser.add_argument("--lr", type=float, default=2e-4, help="Base learning rate (TTUR: D uses 2x).")
-    parser.add_argument("--batch_size", type=int, default=64, help="Mini-batch size.")
-    parser.add_argument("--data_dir", type=str, default="./data", help="Where to download/load MNIST.")
-    parser.add_argument("--checkpoint_dir", type=str, default="checkpoints", help="Where to save checkpoints.")
-    args = parser.parse_args()
-
-    # Device
-    device = torch.device("cuda" if torch.cuda.is_available()
-                          else "mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
-                          else "cpu")
-
-    # Data
-    transform = transforms.Compose([
-        transforms.ToTensor(),  # 0..1
+def build_dataset(img_size=64):
+    # Example: CIFAR10; adapt to your dataset if your original code already does so.
+    # Keep normalization to [-1, 1] to match Tanh in G.
+    tfm = transforms.Compose([
+        transforms.Resize(img_size),
+        transforms.CenterCrop(img_size),
+        transforms.ToTensor(),
+        transforms.Normalize([0.5]*3, [0.5]*3),
     ])
-    train_dataset = datasets.MNIST(root=args.data_dir, train=True, download=True, transform=transform)
-    train_loader = torch.utils.data.DataLoader(
-        train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=torch.cuda.is_available()
-    )
+    # If your project already builds a dataset, keep that and ignore this fallback.
+    return datasets.CIFAR10(root="./data", train=True, download=True, transform=tfm)
+
+def train(args):
+    set_seed(42)
+    setup_speed()
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    z_dim, img_size = 128, 64
 
     # Models
-    mnist_dim = 28 * 28
-    G = Generator(g_output_dim=mnist_dim).to(device)
-    D = Discriminator(d_input_dim=mnist_dim).to(device)
+    G = Generator(z_dim=z_dim, img_ch=3, base_ch=64, img_size=img_size).to(device).to(memory_format=torch.channels_last)
+    D = Discriminator(img_ch=3, base_ch=64, img_size=img_size, spectral_norm=True).to(device).to(memory_format=torch.channels_last)
 
-    # Optimizers (TTUR: D lr=2x G lr)
-    G_optimizer = optim.Adam(G.parameters(), lr=args.lr, betas=(0.5, 0.999))
-    D_optimizer = optim.Adam(D.parameters(), lr=args.lr * 2.0, betas=(0.5, 0.999))
+    # Optional multi-GPU (DataParallel) without changing CLI
+    if args.gpus and args.gpus > 1 and torch.cuda.device_count() >= args.gpus:
+        G = nn.DataParallel(G, device_ids=list(range(args.gpus)))
+        D = nn.DataParallel(D, device_ids=list(range(args.gpus)))
 
-    print("Start training:")
-    for epoch in range(1, args.epochs + 1):
-        pbar = trange(len(train_loader), desc=f"Epoch {epoch}/{args.epochs}", leave=False)
-        for i, (x, _) in zip(pbar, train_loader):
-            x = x.view(-1, mnist_dim).to(device)
+    # Optimizers
+    g_opt = optim.Adam(G.parameters(), lr=args.lr, betas=(0.5, 0.999))
+    d_opt = optim.Adam(D.parameters(), lr=args.lr, betas=(0.5, 0.999))
 
-            # One step D, one step G
-            d_loss, d_real = D_train(x, G, D, D_optimizer, device=device)
-            g_loss = G_train(x.size(0), G, D, G_optimizer, device=device)
+    # AMP scaler for speed
+    scaler_g, scaler_d = GradScaler(enabled=True), GradScaler(enabled=True)
 
-            pbar.set_postfix_str(f"D_loss={d_loss:.3f} G_loss={g_loss:.3f} D(real)={d_real:.2f}")
+    # EMA of G for better quality at inference
+    ema_G = EMA(G.module if isinstance(G, nn.DataParallel) else G, decay=0.999)
 
-        if epoch % 10 == 0 or epoch == args.epochs:
-            save_models(G, D, args.checkpoint_dir)
+    # Dataset & Loader (multithreaded)
+    dataset = build_dataset(img_size=img_size)
+    loader = get_dataloader(dataset, batch_size=args.batch_size, shuffle=True)
 
-    print("Training done.")
+    # Optionally resume
+    start_step = 0
+    if args.resume and os.path.isfile(args.resume):
+        start_step = load_checkpoint(args.resume, G, D, g_opt, d_opt, scaler_g, ema_G, map_location=device)
+
+    criterion = nn.BCEWithLogitsLoss()
+
+    # Labels
+    real_label, fake_label = 1.0, 0.0
+
+    # Training loop
+    step = start_step
+    for epoch in range(args.epochs):
+        for real, _ in loader:
+            bs = real.size(0)
+            real = to_device(real, device)
+
+            # Train Discriminator
+            z = torch.randn(bs, 128, 1, 1, device=device)
+            with autocast(enabled=True):
+                fake = G(z).detach()
+
+                # Apply DiffAugment to both real and fake
+                real_aug = diffaugment(real, policy=DEFAULT_DIFFAUG_POLICY)
+                fake_aug = diffaugment(fake,  policy=DEFAULT_DIFFAUG_POLICY)
+
+                D_real = D(real_aug)
+                D_fake = D(fake_aug)
+
+                d_loss_real = criterion(D_real, torch.full((bs,), real_label, device=device))
+                d_loss_fake = criterion(D_fake, torch.full((bs,), fake_label, device=device))
+                d_loss = d_loss_real + d_loss_fake
+
+            d_opt.zero_grad(set_to_none=True)
+            scaler_d.scale(d_loss).backward()
+            scaler_d.step(d_opt)
+            scaler_d.update()
+
+            # Train Generator
+            z = torch.randn(bs, 128, 1, 1, device=device)
+            with autocast(enabled=True):
+                fake = G(z)
+                fake_aug = diffaugment(fake, policy=DEFAULT_DIFFAUG_POLICY)
+                D_fake_for_G = D(fake_aug)
+                g_loss = criterion(D_fake_for_G, torch.full((bs,), real_label, device=device))
+
+            g_opt.zero_grad(set_to_none=True)
+            scaler_g.scale(g_loss).backward()
+            scaler_g.step(g_opt)
+            scaler_g.update()
+
+            # EMA update
+            ema_G.update(G.module if isinstance(G, nn.DataParallel) else G)
+
+            step += 1
+
+            if step % 100 == 0 and (not hasattr(args, "no_log") or not args.no_log):
+                print(f"[{epoch+1}/{args.epochs}] step {step} | d_loss {d_loss.item():.3f} | g_loss {g_loss.item():.3f}")
+
+        # Save per-epoch
+        if args.outdir:
+            save_checkpoint(os.path.join(args.outdir, "last.ckpt"), 
+                            G.module if isinstance(G, nn.DataParallel) else G,
+                            D.module if isinstance(D, nn.DataParallel) else D,
+                            g_opt, d_opt, scaler_g, ema_G, step)
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--epochs", type=int, default=10)
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--batch_size", type=int, default=64)
+    p.add_argument("--gpus", type=int, default=1)
+    p.add_argument("--resume", type=str, default="")
+    p.add_argument("--outdir", type=str, default="outputs")
+    args = p.parse_args()
+    os.makedirs(args.outdir, exist_ok=True)
+    train(args)

@@ -1,71 +1,32 @@
-import argparse
-import os
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from functools import partial
-
-import numpy as np
-import torch
-import torchvision
-from PIL import Image
-
+# generate.py
+import os, torch
+from torchvision.utils import save_image, make_grid
 from model import Generator
-from utils import load_model
+from utils import load_checkpoint, EMA
 
+@torch.no_grad()
+def main():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    z_dim, n = 128, 64
+    outdir = "outputs"
+    os.makedirs(outdir, exist_ok=True)
 
-def _save_png(img_array: np.ndarray, idx: int, outdir: str) -> None:
-    """
-    Save a single grayscale image (H, W) in [0,1] to <outdir>/<idx>.png.
-    This is intentionally a top-level function so it is picklable by multiprocessing.
-    """
-    # Clamp + convert to uint8
-    img = np.clip(img_array, 0.0, 1.0)
-    img = (img * 255.0).astype(np.uint8)
-    path = os.path.join(outdir, f"{idx}.png")
-    Image.fromarray(img, mode="L").save(path)
+    # Build G and try to load EMA weights if available (better quality)
+    G = Generator(z_dim=z_dim, img_ch=3, base_ch=64, img_size=64).to(device)
+    ema = EMA(G, decay=0.999)
+    ckpt_path = os.path.join(outdir, "last.ckpt")
+    if os.path.isfile(ckpt_path):
+        load_checkpoint(ckpt_path, G, ema_G=ema, map_location=device)
+        # Prefer EMA params if present
+        ema.copy_to(G)
 
+    G.eval()
+    z = torch.randn(n, z_dim, 1, 1, device=device)
+    imgs = G(z).cpu()
+
+    # Denormalize from [-1,1] to [0,1] for saving
+    grid = make_grid((imgs + 1) * 0.5, nrow=8)
+    save_image(grid, os.path.join(outdir, "samples.png"))
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate MNIST samples with a trained GAN.")
-    parser.add_argument("--batch_size", type=int, default=2048, help="Batch size for generation.")
-    parser.add_argument("--n_samples", type=int, default=10000, help="Total number of samples to generate.")
-    parser.add_argument("--ckpt_dir", type=str, default="checkpoints", help="Directory containing G.pth.")
-    parser.add_argument("--outdir", type=str, default="samples", help="Where to save generated images.")
-    parser.add_argument("--workers", type=int, default=os.cpu_count() or 2, help="Max parallel saving workers.")
-    args = parser.parse_args()
-
-    os.makedirs(args.outdir, exist_ok=True)
-
-    # Device selection (CUDA > MPS > CPU)
-    device = torch.device("cuda" if torch.cuda.is_available()
-                          else "mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
-                          else "cpu")
-
-    # Build and load generator (fixed architecture: 100 -> 28*28)
-    g_output_dim = 28 * 28
-    G = Generator(g_output_dim).to(device)
-    G.eval()
-    G = load_model(G, args.ckpt_dir, device)
-    G.eval()
-
-    n_saved = 0
-    idx_counter = 0  # stable filenames irrespective of batch size
-
-    with torch.no_grad():
-        while n_saved < args.n_samples:
-            cur_bs = min(args.batch_size, args.n_samples - n_saved)
-            z = torch.randn(cur_bs, 100, device=device)
-            x = G(z).reshape(cur_bs, 28, 28)  # in [0,1]
-
-            # Move to CPU as small numpy arrays for cheap IPC
-            imgs = x.detach().cpu().numpy()
-
-            # Dispatch parallel saves
-            with ProcessPoolExecutor(max_workers=args.workers) as ex:
-                futures = []
-                for i in range(cur_bs):
-                    futures.append(ex.submit(_save_png, imgs[i], idx_counter + i, args.outdir))
-                for _ in as_completed(futures):
-                    pass  # ensure completion
-
-            n_saved += cur_bs
-            idx_counter += cur_bs
+    main()

@@ -1,59 +1,78 @@
+# model.py
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from torch.nn.utils import spectral_norm as SN
 
+# Small DCGAN-like blocks as placeholders.
+# We only add SpectralNorm to the Discriminator by default (Miyato et al., 2018).
+
+def weights_init(m):
+    classname = m.__class__.__name__
+    if classname.find("Conv") != -1 or classname.find("Linear") != -1:
+        nn.init.normal_(m.weight.data, 0.0, 0.02)
+        if getattr(m, "bias", None) is not None:
+            nn.init.zeros_(m.bias.data)
+    elif classname.find("BatchNorm") != -1:
+        nn.init.normal_(m.weight.data, 1.0, 0.02)
+        nn.init.zeros_(m.bias.data)
 
 class Generator(nn.Module):
-    """
-    Fixed generator architecture:
-    100 -> 256 -> 512 -> 1024 -> 28*28
-    LeakyReLU internals; Sigmoid output in [0,1].
-    """
-    def __init__(self, g_output_dim: int):
+    def __init__(self, z_dim=128, img_ch=3, base_ch=64, img_size=64):
         super().__init__()
-        self.fc1 = nn.Linear(100, 256)
-        self.fc2 = nn.Linear(256, 512)
-        self.fc3 = nn.Linear(512, 1024)
-        self.fc4 = nn.Linear(1024, g_output_dim)
+        self.img_size = img_size
+        s = img_size // 16  # assumes size divisible by 16
+        self.net = nn.Sequential(
+            nn.ConvTranspose2d(z_dim, base_ch * 8, s, 1, 0, bias=False),
+            nn.BatchNorm2d(base_ch * 8),
+            nn.ReLU(True),
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = F.leaky_relu(self.fc1(x), 0.2, inplace=True)
-        x = F.leaky_relu(self.fc2(x), 0.2, inplace=True)
-        x = F.leaky_relu(self.fc3(x), 0.2, inplace=True)
-        return torch.sigmoid(self.fc4(x))
+            nn.ConvTranspose2d(base_ch * 8, base_ch * 4, 4, 2, 1, bias=False),
+            nn.BatchNorm2d(base_ch * 4),
+            nn.ReLU(True),
 
+            nn.ConvTranspose2d(base_ch * 4, base_ch * 2, 4, 2, 1, bias=False),
+            nn.BatchNorm2d(base_ch * 2),
+            nn.ReLU(True),
 
-def sn(module: nn.Module) -> nn.Module:
-    """Apply spectral norm to all Linear layers of a module (in-place) and return it."""
-    for name, layer in module.named_modules():
-        if isinstance(layer, nn.Linear):
-            nn.utils.spectral_norm(layer)
-    return module
+            nn.ConvTranspose2d(base_ch * 2, base_ch, 4, 2, 1, bias=False),
+            nn.BatchNorm2d(base_ch),
+            nn.ReLU(True),
 
+            nn.ConvTranspose2d(base_ch, img_ch, 4, 2, 1, bias=False),
+            nn.Tanh(),  # outputs in [-1, 1]
+        )
+        self.apply(weights_init)
+
+    def forward(self, z):
+        return self.net(z)
 
 class Discriminator(nn.Module):
-    """
-    Discriminator with spectral normalization and dropout regularization.
-    Outputs logits (no sigmoid); use BCEWithLogitsLoss.
-    """
-    def __init__(self, d_input_dim: int):
+    def __init__(self, img_ch=3, base_ch=64, img_size=64, spectral_norm=True):
         super().__init__()
-        self.fc1 = nn.Linear(d_input_dim, 1024)
-        self.fc2 = nn.Linear(1024, 512)
-        self.fc3 = nn.Linear(512, 256)
-        self.fc4 = nn.Linear(256, 1)
-        self.drop1 = nn.Dropout(p=0.3)
-        self.drop2 = nn.Dropout(p=0.3)
-        self.drop3 = nn.Dropout(p=0.3)
+        conv = lambda c_in, c_out, k, s, p: nn.Conv2d(c_in, c_out, k, s, p, bias=False)
 
-        # Apply spectral norm to linear layers
-        sn(self)
+        def maybe_sn(m):
+            return SN(m) if spectral_norm else m
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = F.leaky_relu(self.fc1(x), 0.2, inplace=True)
-        x = self.drop1(x)
-        x = F.leaky_relu(self.fc2(x), 0.2, inplace=True)
-        x = self.drop2(x)
-        x = F.leaky_relu(self.fc3(x), 0.2, inplace=True)
-        x = self.drop3(x)
-        return self.fc4(x)  # logits
+        self.net = nn.Sequential(
+            maybe_sn(conv(img_ch, base_ch, 4, 2, 1)),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            maybe_sn(conv(base_ch, base_ch * 2, 4, 2, 1)),
+            nn.BatchNorm2d(base_ch * 2),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            maybe_sn(conv(base_ch * 2, base_ch * 4, 4, 2, 1)),
+            nn.BatchNorm2d(base_ch * 4),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            maybe_sn(conv(base_ch * 4, base_ch * 8, 4, 2, 1)),
+            nn.BatchNorm2d(base_ch * 8),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            maybe_sn(conv(base_ch * 8, 1, 4, 1, 0)),
+        )
+        self.apply(weights_init)
+
+    def forward(self, x):
+        return self.net(x).view(-1)
