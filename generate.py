@@ -1,32 +1,71 @@
-# generate.py
-import os, torch
-from torchvision.utils import save_image, make_grid
+import torch 
+import torchvision
+import os
+import argparse
+
 from model import Generator
-from utils import load_checkpoint, EMA
+from utils import load_model
 
-@torch.no_grad()
-def main():
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    z_dim, n = 128, 64
-    outdir = "outputs"
-    os.makedirs(outdir, exist_ok=True)
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Generate MNIST samples with a trained GAN.')
+    parser.add_argument("--batch_size", type=int, default=2048,
+                        help="Batch size used per generation step.")
+    parser.add_argument("--bacth_size", dest="batch_size", type=int,
+                        help="Alias for --batch_size (kept for README typo compatibility).")
+    parser.add_argument("--checkpoint_dir", type=str, default="checkpoints",
+                        help="Directory containing G.pth.")
+    parser.add_argument("--n_samples", type=int, default=10000,
+                        help="Total number of samples to generate.")
+    parser.add_argument("--outdir", type=str, default="samples",
+                        help="Where to save generated PNGs.")
+    args = parser.parse_args()
 
-    # Build G and try to load EMA weights if available (better quality)
-    G = Generator(z_dim=z_dim, img_ch=3, base_ch=64, img_size=64).to(device)
-    ema = EMA(G, decay=0.999)
-    ckpt_path = os.path.join(outdir, "last.ckpt")
-    if os.path.isfile(ckpt_path):
-        load_checkpoint(ckpt_path, G, ema_G=ema, map_location=device)
-        # Prefer EMA params if present
-        ema.copy_to(G)
+    # Select device (CUDA > MPS > CPU)
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        print("Using device: CUDA")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+        print("Using device: MPS (Apple Metal)")
+    else:
+        device = torch.device("cpu")
+        print("Using device: CPU")
 
-    G.eval()
-    z = torch.randn(n, z_dim, 1, 1, device=device)
-    imgs = G(z).cpu()
+    print('Model Loading...')
+    # Generator outputs MNIST-sized flattened vectors in [-1,1] (tanh at the end)
+    mnist_dim = 784
+    model = Generator(g_output_dim=mnist_dim).to(device)
 
-    # Denormalize from [-1,1] to [0,1] for saving
-    grid = make_grid((imgs + 1) * 0.5, nrow=8)
-    save_image(grid, os.path.join(outdir, "samples.png"))
+    # Load trained weights (handles DataParallel checkpoints transparently)
+    model = load_model(model, args.checkpoint_dir, device)
 
-if __name__ == "__main__":
-    main()
+    # Allow multi-GPU inference via DataParallel if present
+    if torch.cuda.device_count() > 1:
+        model = torch.nn.DataParallel(model)
+    model.eval()
+    print('Model loaded.')
+
+    print('Start Generating')
+    os.makedirs(args.outdir, exist_ok=True)
+
+    # Generate exactly n_samples (10000) images in batches
+    n_samples = 0
+    with torch.no_grad():
+        while n_samples < args.n_samples:
+            bs = min(args.batch_size, args.n_samples - n_samples)
+            z = torch.randn(bs, 100, device=device)
+            x = model(z)                   # (bs, 784), in [-1,1]
+            x = x.reshape(bs, 1, 28, 28)   # reshape to (N, C=1, H=28, W=28)
+
+            # Save one PNG per image
+            for k in range(x.shape[0]):
+                if n_samples < args.n_samples:
+                    # normalize=True + value_range keeps proper visualization for tanh outputs
+                    torchvision.utils.save_image(
+                        x[k:k+1],
+                        os.path.join(args.outdir, f'{n_samples}.png'),
+                        normalize=True, value_range=(-1, 1)
+                    )
+                    n_samples += 1
+
+    print(f'Done. Saved {n_samples} images to {args.outdir}.')
