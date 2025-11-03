@@ -5,8 +5,9 @@ import argparse
 from torchvision import datasets, transforms
 import torch.nn as nn
 import torch.optim as optim
-from model import Generator, Discriminator
-from utils import D_train, G_train, save_models
+from model import Generator, Discriminator, DiscriminatorLSGAN
+from utils import D_train, G_train, D_train_lsgan, G_train_lsgan, save_models
+from tqdm import tqdm
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Train GAN on MNIST.')
@@ -69,32 +70,64 @@ if __name__ == '__main__':
     print('Dataset loaded.')
 
     # Model setup
+    method = "lsgan"
+    # "vanilla" to choose the initial GAN loss
+    
     print('Model loading...')
     mnist_dim = 784
     G = Generator(g_output_dim=mnist_dim).to(device)
-    D = Discriminator(mnist_dim).to(device)
+    if method == "vanilla":
+        D = Discriminator(mnist_dim).to(device)
+    elif method == "lsgan":
+        D = DiscriminatorLSGAN(mnist_dim).to(device)
 
     # Wrap models in DataParallel if multiple GPUs are available
     if args.gpus > 1:
         G = torch.nn.DataParallel(G)
         D = torch.nn.DataParallel(D)
     print('Model loaded.')
-
+    
     # Loss and optimizers
-    criterion = nn.BCELoss()
+
+    if method == "vanilla":
+        criterion = nn.BCELoss()
+    elif method == "lsgan":
+        criterion = nn.MSELoss()
     G_optimizer = optim.Adam(G.parameters(), lr=args.lr)
-    D_optimizer = optim.Adam(D.parameters(), lr=args.lr)
 
+    if method == "lsgan":
+        D_optimizer = optim.Adam(D.parameters(), lr=args.lr * 0.005)  # Slow down D
+    else:
+        D_optimizer = optim.Adam(D.parameters(), lr=args.lr)
 
-    print('Start training:')
-    n_epoch = args.epochs
-    for epoch in range(1, n_epoch + 1):
-        for batch_idx, (x, _) in enumerate(train_loader):
-            x = x.view(-1, mnist_dim).to(device)
-            D_train(x, G, D, D_optimizer, criterion, device)
-            G_train(x, G, D, G_optimizer, criterion, device)
+    # add tqdm
+    if method == "vanilla":
+        print('Start training vanilla GAN:')
+        n_epoch = args.epochs
+        for epoch in range(1, n_epoch + 1):
+            loop = tqdm(train_loader, desc=f"Epoch {epoch}/{n_epoch}")
+            for batch_idx, (x, _) in enumerate(loop):
+                x = x.view(-1, mnist_dim).to(device)
+                D_loss = D_train(x, G, D, D_optimizer, criterion, device)
+                G_loss = G_train(x, G, D, G_optimizer, criterion, device)
+                loop.set_postfix(D_loss=f'{D_loss:.4f}', G_loss=f'{G_loss:.4f}')
+            if epoch % 10 == 0:
+                save_models(G, D, 'checkpoints')
 
-        if epoch % 10 == 0:
-            save_models(G, D, 'checkpoints')
-
+    elif method == "lsgan":
+        print('Start training LSGAN:')
+        n_epoch = args.epochs
+        for epoch in range(1, n_epoch + 1):
+            loop = tqdm(train_loader, desc=f"Epoch {epoch}/{n_epoch}")
+            for batch_idx, (x, _) in enumerate(loop):
+                x = x.view(-1, mnist_dim).to(device)
+                
+                # Update D only every 3 batches to slow down D
+                if batch_idx % 3 == 0:
+                    D_loss = D_train_lsgan(x, G, D, D_optimizer, criterion, device)
+                
+                G_loss = G_train_lsgan(x, G, D, G_optimizer, criterion, device)
+                loop.set_postfix(D_loss=f'{D_loss:.4f}', G_loss=f'{G_loss:.4f}')
+            if epoch % 10 == 0:
+                save_models(G, D, 'checkpoints')
     print('Training done.')

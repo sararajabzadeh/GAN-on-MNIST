@@ -3,6 +3,7 @@ import torchvision
 import os
 import argparse
 
+from tqdm import tqdm
 
 from model import Generator
 from utils import load_model
@@ -42,14 +43,19 @@ if __name__ == '__main__':
 
     n_samples = 0
     with torch.no_grad():
-        while n_samples<10000:
+        pbar = tqdm(total=10000, desc="Generating samples")
+        while n_samples < 10000:
             z = torch.randn(args.batch_size, 100).to(device)
             x = model(z)
             x = x.reshape(args.batch_size, 28, 28)
             for k in range(x.shape[0]):
-                if n_samples<10000:
+                if n_samples < 10000:
                     torchvision.utils.save_image(x[k:k+1], os.path.join('samples', f'{n_samples}.png'))         
                     n_samples += 1
+                    pbar.update(1)
+        pbar.close()
+    
+    print('Generating finished.')
 
 
     
