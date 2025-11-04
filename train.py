@@ -5,9 +5,10 @@ import argparse
 from torchvision import datasets, transforms
 import torch.nn as nn
 import torch.optim as optim
-from model import Generator, Discriminator, DiscriminatorLSGAN
-from utils import D_train, G_train, D_train_lsgan, G_train_lsgan, save_models
+from model import Generator, Discriminator, DiscriminatorLSGAN, Critic
+from utils import C_train_wgan_gp, D_train, G_train, D_train_lsgan, G_train_lsgan, G_train_wgan_gp, save_models
 from tqdm import tqdm
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Train GAN on MNIST.')
@@ -70,21 +71,30 @@ if __name__ == '__main__':
     print('Dataset loaded.')
 
     # Model setup
-    method = "lsgan"
+    method = "vanilla"
+    # method = "lsgan"
     # "vanilla" to choose the initial GAN loss
     
     print('Model loading...')
     mnist_dim = 784
     G = Generator(g_output_dim=mnist_dim).to(device)
     if method == "vanilla":
+        G = Generator(g_output_dim=mnist_dim).to(device)
         D = Discriminator(mnist_dim).to(device)
     elif method == "lsgan":
+        G = Generator(g_output_dim=mnist_dim).to(device)
         D = DiscriminatorLSGAN(mnist_dim).to(device)
+    elif method == "wgangp":
+        G = Generator(g_output_dim=mnist_dim).to(device)
+        C = Critic(mnist_dim).to(device)
 
     # Wrap models in DataParallel if multiple GPUs are available
     if args.gpus > 1:
         G = torch.nn.DataParallel(G)
-        D = torch.nn.DataParallel(D)
+        if method in ["vanilla", "lsgan"]:
+            D = torch.nn.DataParallel(D)
+        elif method == "wgangp":
+            C = torch.nn.DataParallel(C)
     print('Model loaded.')
     
     # Loss and optimizers
@@ -93,12 +103,16 @@ if __name__ == '__main__':
         criterion = nn.BCELoss()
     elif method == "lsgan":
         criterion = nn.MSELoss()
-    G_optimizer = optim.Adam(G.parameters(), lr=args.lr)
-
+    
     if method == "lsgan":
-        D_optimizer = optim.Adam(D.parameters(), lr=args.lr * 0.005)  # Slow down D
-    else:
+        G_optimizer = optim.Adam(G.parameters(), lr=args.lr, betas=(0.5, 0.999))
+        D_optimizer = optim.Adam(D.parameters(), lr=args.lr * 0.1, betas=(0.5, 0.999))
+    elif method == "vanilla":
+        G_optimizer = optim.Adam(G.parameters(), lr=args.lr)
         D_optimizer = optim.Adam(D.parameters(), lr=args.lr)
+    elif method == "wgangp":
+        G_optimizer = optim.Adam(G.parameters(), lr=0.0001, betas=(0.0, 0.9))
+        C_optimizer = optim.Adam(C.parameters(), lr=0.0001, betas=(0.0, 0.9))
 
     # add tqdm
     if method == "vanilla":
@@ -121,13 +135,44 @@ if __name__ == '__main__':
             loop = tqdm(train_loader, desc=f"Epoch {epoch}/{n_epoch}")
             for batch_idx, (x, _) in enumerate(loop):
                 x = x.view(-1, mnist_dim).to(device)
-                
-                # Update D only every 3 batches to slow down D
-                if batch_idx % 3 == 0:
-                    D_loss = D_train_lsgan(x, G, D, D_optimizer, criterion, device)
-                
-                G_loss = G_train_lsgan(x, G, D, G_optimizer, criterion, device)
+
+                # # Update D only every 10 batches to slow down D
+                # if batch_idx % 5 == 0:
+                D_loss = D_train_lsgan(x, G, D, D_optimizer, criterion, device)
+                for i in range(2):  # Update G multiple times
+                    G_loss = G_train_lsgan(x, G, D, G_optimizer, criterion, device)
                 loop.set_postfix(D_loss=f'{D_loss:.4f}', G_loss=f'{G_loss:.4f}')
             if epoch % 10 == 0:
                 save_models(G, D, 'checkpoints')
+
+    elif method == "wgangp":
+        n_critics = 5
+        lambda_gp = 10.0
+        print(f'Start training WGAN-GP (n_critic={n_critics}, lambda_gp={lambda_gp}):')
+        for epoch in range(1, args.epochs + 1):
+            loop = tqdm(train_loader, desc=f"Epoch {epoch}/{args.epochs}")
+            
+            for batch_idx, (x, _) in enumerate(loop):
+                x = x.view(-1, mnist_dim).to(device)
+                
+                # Train Critic n_critic times
+                for _ in range(n_critics):
+                    C_loss, C_real, C_fake = C_train_wgan_gp(x, G, C, C_optimizer, device, lambda_gp=lambda_gp)
+
+                # Train Generator once
+                G_loss = G_train_wgan_gp(x, G, C, G_optimizer, device)
+                
+                # Wasserstein distance estimate: C(real) - C(fake)
+                W_dist = C_real - C_fake
+                
+                loop.set_postfix(
+                    C_loss=f'{C_loss:.4f}',
+                    G_loss=f'{G_loss:.4f}', 
+                    W_dist=f'{W_dist:.4f}'
+                )
+            
+            if epoch % 10 == 0:
+                save_models(G, C, 'checkpoints')
+                print(f"\nEpoch {epoch}: Wasserstein Distance = {W_dist:.4f}")
+    
     print('Training done.')

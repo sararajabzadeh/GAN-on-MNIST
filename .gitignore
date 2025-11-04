@@ -1,3 +1,14 @@
 samples/
 venv/
 outputs/
+data/
+latentGA/
+latentRS/
+lsgan_success/
+samples_baseline/
+samples_latentGA/
+samples_latentRS/
+samples_combined/
+vanilla200/
+wgan_50epochs/
+wgangp_100epochs_tune/

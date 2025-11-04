@@ -47,7 +47,7 @@ def feat_extractor(images, batch_size=64, device = 'cuda'):
             feats.append(feat)
     return np.concatenate(feats)
 
-def precision_recall(real_feat, gen_feat, k=3):
+def precision_recall(real_feat, gen_feat, k=10):
     # Calculate Precision and Recall using k-NN
     model1 = NearestNeighbors(n_neighbors=k+1, metric = 'euclidean')
     model1.fit(real_feat)
@@ -91,7 +91,7 @@ def load_samples(dir_path = 'samples', n_samples=10000):
     return images
 
 if __name__ == '__main__':
-    sample_dir = 'samples'
+    sample_dir = 'samples_latentGA'  # Change this to evaluate different methods
     batch_size = 128
     k = 3
     n_samples = 10000
@@ -185,6 +185,17 @@ Drastic improvement by training longer!
 I wonder - what is the limit for this?
 Images showed first sign of quality too.
 
+Try even longer: n_epochs = 200
+FID: 49.59930868411883
+Precision: 0.2771
+Recall: 0.2778
+Most images are clearly digits now.
+
+Oh, using latentGA with vanillaGAN slightly degraded FID but also precision and recall:
+FID: 47.58667105212941
+Precision: 0.2638
+Recall: 0.2589
+
 LSGAN, with n_epochs = 10, and discriminator still with sigmoid output:
 FID: 370.6992953271262
 Precision: 0.0
@@ -196,5 +207,51 @@ reduce D learning rate to 0.01 of G lr.
 FID: 359.44162035131654
 Precision: 0.0
 Recall: 0.0
+
+LSGAN with n_epochs = 100, discriminator without sigmoid.
+slow down to 0.005 of G lr.
+FID: 307.5389413883167
+Precision: 0.0
+Recall: 0.0
+
+LSGAN with n_epochs = 100, same discriminator but with dropout layers + spectral norm.
+Use label smoothing and grad clip too.
+and lr for D is 0.1 of G lr.
+Extensive hyperparameter tuning.
+FID: 66.62349451612502
+Precision: 0.1412
+Recall: 0.1043
+
+WGAN-GP, n_epochs = 50, n_critic = 5, lambda_gp = 10
+FID: 71.97895430302876
+Precision: 0.1466
+Recall: 0.1036
+
+WGAN-GP, n_epochs = 100, n_critic = 10, lambda_gp = 50. Further tuning.
+FID: 58.53488783877563
+Precision: 0.1517
+Recall: 0.1576
+
+WGAN-GP, untuned:
+FID: 58.53488783877563
+Precision: 0.1517
+Recall: 0.1576
+
+WGAN-GP, un-tuned + Latent Sampling with latentRS 
+FID: 231.1974193125788
+Precision: 0.2623
+Recall: 0.0428
+All 1!
+
+With latentGA
+FID: 61.63314232358955
+Precision: 0.1551
+Recall: 0.1125
+
+With baseline
+FID: 64.31430237246931
+Precision: 0.1503
+Recall: 0.1172
+
 
 '''
