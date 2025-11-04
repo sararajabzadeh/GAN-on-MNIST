@@ -36,8 +36,15 @@ if __name__ == '__main__':
     mnist_dim = 784
     model = Generator(g_output_dim=mnist_dim).to(device)
 
-    # Load trained weights (handles DataParallel checkpoints transparently)
-    model = load_model(model, args.checkpoint_dir, device)
+    # Prefer EMA weights if available
+    ema_path = os.path.join(args.checkpoint_dir, 'G_ema.pth')
+    if os.path.exists(ema_path):
+        ckpt = torch.load(ema_path, map_location=device)
+        print("Loaded EMA generator weights (G_ema.pth).")
+        model.load_state_dict({k.replace('module.', ''): v for k, v in ckpt.items()})
+    else:
+        model = load_model(model, args.checkpoint_dir, device)
+        print("Loaded plain generator weights via load_model().")
 
     # Allow multi-GPU inference via DataParallel if present
     if torch.cuda.device_count() > 1:

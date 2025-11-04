@@ -5,7 +5,7 @@ import torch.nn.functional as F
 """
 Simple MLP GAN for MNIST:
 - Generator: 100-dim noise -> 784-dim image (flattened 28x28), tanh range [-1,1]
-- Discriminator: 784-dim image -> probability via sigmoid
+- Discriminator: 784-dim image -> real-valued score (no sigmoid; used with f-GAN / PR losses)
 Weight init: Xavier (helps with stable training on small MLPs).
 """
 
@@ -33,6 +33,7 @@ class Generator(nn.Module):
         x = F.leaky_relu(self.fc3(x), 0.2)
         return torch.tanh(self.fc4(x))  # match image normalization in training
 
+
 class Discriminator(nn.Module):
     def __init__(self, d_input_dim: int):
         super(Discriminator, self).__init__()
@@ -54,4 +55,5 @@ class Discriminator(nn.Module):
         x = F.leaky_relu(self.fc1(x), 0.2)
         x = F.leaky_relu(self.fc2(x), 0.2)
         x = F.leaky_relu(self.fc3(x), 0.2)
-        return torch.sigmoid(self.fc4(x))  # output in [0,1] for BCELoss
+        # NOTE: raw score (logit), no sigmoid. Needed for f-GAN / PR losses.
+        return self.fc4(x)

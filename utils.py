@@ -6,8 +6,6 @@ import torch.nn.functional as F
 # ============================================================
 # Differentiable Augmentations (DiffAugment) + ADA utilities
 # ============================================================
-# - DiffAugment (Zhao et al., NeurIPS'20): color, translation, cutout, applied to BOTH real and fake before D, in a differentiable way.
-# - ADA (Karras et al., NeurIPS'20): adjusts augmentation strength dynamically to avoid D overfitting and improve diversity/precision.
 
 def _ensure_nchw(x_flat, channels=1, height=28, width=28):
     """Ensure tensor is (N,C,H,W). Accepts (N,HW) or (N,C,H,W)."""
@@ -142,21 +140,67 @@ def apply_spectral_norm(module: nn.Module):
     return module
 
 # ============================================================
-# Training helpers
+# PR-divergence losses (Chi2 variant)
 # ============================================================
 
-def D_train(x, G, D, D_optimizer, criterion, device,
+def chi2_loss_dis(dis_fake, dis_real):
+    """
+    Chi^2 f-GAN discriminator loss (dual) for PR training.
+    dis_fake, dis_real are raw D scores.
+    """
+    dis_fake = torch.clamp(dis_fake, min=-2)
+    dis_real = torch.clamp(dis_real, max=5)
+    loss_real = -torch.mean(dis_real)
+    loss_fake = torch.mean((dis_fake ** 2) / 4.0 + dis_fake)
+    return loss_real, loss_fake
+
+
+class PRLoss(nn.Module):
+    """
+    PR-divergence primal loss for the generator, using Chi2 'rate'.
+    lam (lambda) controls precision/recall tradeoff.
+    """
+    def __init__(self, lam: float = 1.0):
+        super(PRLoss, self).__init__()
+        self.l = lam
+
+    def rate(self, Dx):
+        # Chi^2 rate: clamp, then r(Dx) = Dx/2 + 1
+        Dx = torch.clamp(Dx, min=-2, max=5)
+        return Dx / 2.0 + 1.0
+
+    def alpha(self, pqr, pqf):
+        lbd = self.l
+        a = torch.clamp(lbd * pqf, max=1) * 0.5 + torch.clamp(1.0 / pqr, max=lbd) * 0.5
+        return a.mean()
+
+    def beta(self, pqr, pqf):
+        lbd = self.l
+        b = torch.clamp(pqf, max=1.0 / lbd) * 0.5 + torch.clamp(1.0 / (pqr * lbd), max=1) * 0.5
+        return b.mean()
+
+    def forward(self, Dxr, Dxf):
+        """
+        Dxr: D(real)
+        Dxf: D(fake)
+        """
+        pqr = self.rate(Dxr)
+        pqf = self.rate(Dxf)
+        loss = -0.5 * self.alpha(pqr, pqf) - 0.5 * self.beta(pqr, pqf)
+        return loss
+
+# ============================================================
+# Training helpers (PR-divergence version)
+# ============================================================
+
+def D_train(x, G, D, D_optimizer, device,
            augment_fn=None, ada_state: ADAState=None,
-           r1_gamma: float = 10.0, label_smoothing: float = 0.1,
+           r1_gamma: float = 10.0,
            instance_noise_std: float = 0.0):
     """
-    Train the discriminator for one step.
-    Args keep backward compatibility; new ones are optional:
-      - augment_fn: DiffAugment callable (applied to real & fake).
-      - ada_state: if given, updates augmentation prob p online.
-      - r1_gamma: gradient penalty on D(real) (0 disables).
-      - label_smoothing: smooth real/fake labels (helps against overconfidence).
-      - instance_noise_std: Gaussian noise on inputs to D (0 disables).
+    Train the discriminator for one step using Chi^2 f-GAN loss + optional R1 and DiffAug.
+
+    NOTE: no BCE / labels; D outputs raw scores.
     """
     D.zero_grad()
 
@@ -164,8 +208,6 @@ def D_train(x, G, D, D_optimizer, criterion, device,
     x_real = x.to(device)
     if x_real.dim() == 4:
         x_real = x_real.view(x_real.size(0), -1)  # flatten for MLP D
-    # Label smoothing: real targets slightly < 1.0
-    y_real = torch.ones(x_real.size(0), 1, device=device) * (1.0 - label_smoothing)
 
     x_real_aug = augment_fn(x_real) if augment_fn is not None else x_real
     if instance_noise_std > 0:
@@ -174,9 +216,8 @@ def D_train(x, G, D, D_optimizer, criterion, device,
     x_real_aug.requires_grad_(r1_gamma > 0)
 
     D_output_real = D(x_real_aug)
-    D_real_loss = criterion(D_output_real, y_real)
 
-    # R1 gradient penalty on real (stabilizes D and reduces sharp decision boundaries)
+    # R1 gradient penalty on real
     r1_pen = torch.tensor(0.0, device=device)
     if r1_gamma > 0:
         grad_real = torch.autograd.grad(
@@ -193,38 +234,52 @@ def D_train(x, G, D, D_optimizer, criterion, device,
     x_fake_aug = augment_fn(x_fake) if augment_fn is not None else x_fake
     if instance_noise_std > 0:
         x_fake_aug = x_fake_aug + torch.randn_like(x_fake_aug) * instance_noise_std
-    # Label smoothing: fake targets slightly > 0.0
-    y_fake = torch.zeros(x_real.size(0), 1, device=device) + label_smoothing
 
     D_output_fake = D(x_fake_aug)
-    D_fake_loss = criterion(D_output_fake, y_fake)
 
-    # Optimize D
-    D_loss = D_real_loss + D_fake_loss + r1_pen
+    # Chi^2 discriminator loss
+    loss_real, loss_fake = chi2_loss_dis(D_output_fake, D_output_real)
+    D_loss = loss_real + loss_fake + r1_pen
     D_loss.backward()
     D_optimizer.step()
 
-    # Update ADA using real predictions
+    # Update ADA using *probabilities* from real scores (apply sigmoid here)
     if ada_state is not None:
-        ada_state.update(D_output_real.detach(), batch_size=x_real.size(0))
+        real_probs = torch.sigmoid(D_output_real.detach())
+        ada_state.update(real_probs, batch_size=x_real.size(0))
 
     return D_loss.item()
 
-def G_train(x, G, D, G_optimizer, criterion, device, augment_fn=None):
+
+def G_train(x, G, D, G_optimizer, device,
+            augment_fn=None, pr_loss: PRLoss = None):
     """
-    Train the generator for one step.
-    We apply the same augmentations to G's outputs before feeding D.
+    Train the generator for one step using PR-divergence (Chi2-based) loss.
+
+    We need both D(real) and D(fake) for the PR primal loss.
     """
+    if pr_loss is None:
+        raise ValueError("G_train requires a PRLoss instance (pr_loss).")
+
     G.zero_grad()
     batch_size = x.size(0)
 
+    # Fake samples
     z = torch.randn(batch_size, 100, device=device)
-    y = torch.ones(batch_size, 1, device=device)  # want D to output 1.0 for fakes
-
     G_output = G(z)
     G_output_aug = augment_fn(G_output) if augment_fn is not None else G_output
-    D_output = D(G_output_aug)
-    G_loss = criterion(D_output, y)
+    D_fake = D(G_output_aug)
+
+    # Real scores (no grad needed for D(real) in generator step)
+    x_real = x.to(device)
+    if x_real.dim() == 4:
+        x_real = x_real.view(x_real.size(0), -1)
+    x_real_aug = augment_fn(x_real) if augment_fn is not None else x_real
+    with torch.no_grad():
+        D_real = D(x_real_aug)
+
+    # PR-divergence generator loss
+    G_loss = pr_loss(D_real, D_fake)
 
     G_loss.backward()
     G_optimizer.step()

@@ -2,48 +2,62 @@ import os
 import argparse
 from tqdm import tqdm
 import torch
-import torch.nn as nn
 import torch.optim as optim
 from torchvision import datasets, transforms
 
 from model import Generator, Discriminator
 from utils import (
     D_train, G_train, save_models,
-    build_diffaugment, ADAState, apply_spectral_norm
+    build_diffaugment, ADAState, apply_spectral_norm,
+    PRLoss,
 )
 
 def main():
-    parser = argparse.ArgumentParser(description='Train GAN on MNIST.')
+    parser = argparse.ArgumentParser(description='PR-divergence GAN on MNIST.')
+
     # Core training args
-    parser.add_argument("--epochs", type=int, default=100, help="Number of epochs for training.")
-    parser.add_argument("--lr", type=float, default=0.0002, help="(Compatibility) base LR; used if g/d lrs not provided.")
-    parser.add_argument("--g_lr", type=float, default=None, help="Generator LR (default: --lr).")
-    parser.add_argument("--d_lr", type=float, default=None, help="Discriminator LR (default: --lr).")
-    parser.add_argument("--batch_size", type=int, default=64, help="Mini-batch size.")
-    parser.add_argument("--gpus", type=int, default=-1, help="Number of GPUs to use (-1 for all available).")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument("--epochs", type=int, default=200,
+                        help="Number of epochs for training.")
+    parser.add_argument("--lr", type=float, default=0.0002,
+                        help="Base LR if g_lr/d_lr are not given.")
+    parser.add_argument("--g_lr", type=float, default=None,
+                        help="Generator LR (default: --lr).")
+    parser.add_argument("--d_lr", type=float, default=None,
+                        help="Discriminator LR (default: --lr).")
+    parser.add_argument("--batch_size", type=int, default=128,
+                        help="Mini-batch size.")
+    parser.add_argument("--gpus", type=int, default=1,
+                        help="Number of GPUs to use (-1 for all available).")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Random seed.")
     parser.add_argument("--data_path", type=str, default=None,
                         help="Path to dataset. If None, will use $DATA or './data'.")
 
     # Augmentation / ADA
-    parser.add_argument("--diffaug", type=str, default="color,translation,cutout",
-                        help="Comma-separated DiffAug policies (color,translation,cutout). Empty string disables.")
+    parser.add_argument("--diffaug", type=str, default="translation,cutout",
+                        help="Comma-separated DiffAug policies.")
     parser.add_argument("--diffaug_p", type=float, default=1.0,
                         help="Base probability for DiffAugment if ADA is off.")
-    parser.add_argument("--ada", action="store_true", help="Enable Adaptive Discriminator Augmentation (ADA).")
-    parser.add_argument("--ada_target", type=float, default=0.6, help="ADA target for real score.")
-    parser.add_argument("--ada_kimg", type=int, default=500, help="ADA speed (thousands of images).")
-    parser.add_argument("--ada_interval", type=int, default=4, help="ADA update interval (steps).")
+    parser.add_argument("--ada", action="store_true",
+                        help="Enable Adaptive Discriminator Augmentation (ADA).")
+    parser.add_argument("--ada_target", type=float, default=0.6,
+                        help="ADA target for real score.")
+    parser.add_argument("--ada_kimg", type=int, default=500,
+                        help="ADA speed (thousands of images).")
+    parser.add_argument("--ada_interval", type=int, default=4,
+                        help="ADA update interval (steps).")
 
     # Regularization / stability
     parser.add_argument("--sn", action="store_true", default=True,
                         help="Apply spectral norm to D (default: on).")
-    parser.add_argument("--r1_gamma", type=float, default=10.0,
+    parser.add_argument("--r1_gamma", type=float, default=2.0,
                         help="R1 gradient penalty strength on real (0 to disable).")
-    parser.add_argument("--label_smoothing", type=float, default=0.1,
-                        help="Label smoothing epsilon for D (real=1-ε, fake=ε).")
     parser.add_argument("--instance_noise_std", type=float, default=0.0,
                         help="Std of Gaussian instance noise to D inputs (0 disables).")
+
+    # PR-divergence lambda (trade-off parameter)
+    parser.add_argument("--pr_lambda", type=float, default=0.7,
+                        help="Lambda parameter for PR-divergence (Chi2-based).")
 
     # Optional learning-rate decay
     parser.add_argument("--lr_decay", type=float, default=1.0,
@@ -59,7 +73,6 @@ def main():
     if torch.cuda.is_available():
         device = torch.device("cuda")
         print("Using device: CUDA")
-        # Use all available GPUs if --gpus -1
         if args.gpus == -1:
             args.gpus = torch.cuda.device_count()
             print(f"Using {args.gpus} GPUs.")
@@ -70,11 +83,10 @@ def main():
         device = torch.device("cpu")
         print("Using device: CPU")
 
-    # Speed-ups on CUDA (useful on clusters)
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
 
-    # Paths & data (honor $DATA; otherwise default to ./data)
+    # Paths & data
     os.makedirs('checkpoints', exist_ok=True)
     data_path = args.data_path or os.getenv('DATA') or "data"
     to_download = not os.path.isdir(os.path.join(data_path, "MNIST"))
@@ -87,7 +99,6 @@ def main():
     train_dataset = datasets.MNIST(root=data_path, train=True, transform=transform, download=to_download)
     test_dataset = datasets.MNIST(root=data_path, train=False, transform=transform, download=to_download)
 
-    # DataLoader tuned for server: multi-workers & pin_memory on GPU
     num_workers = min(8, os.cpu_count() or 4)
     pin_memory = True if device.type == "cuda" else False
     train_loader = torch.utils.data.DataLoader(
@@ -96,7 +107,7 @@ def main():
         shuffle=True,
         num_workers=num_workers,
         pin_memory=pin_memory,
-        drop_last=True,          # keeps batch shapes consistent
+        drop_last=True,
     )
     test_loader = torch.utils.data.DataLoader(
         dataset=test_dataset,
@@ -114,39 +125,46 @@ def main():
     G = Generator(g_output_dim=mnist_dim).to(device)
     D = Discriminator(d_input_dim=mnist_dim).to(device)
 
-    # Spectral normalization on D improves Lipschitz stability (on by default)
+    # EMA generator (kept on single device)
+    G_ema = Generator(g_output_dim=mnist_dim).to(device)
+    G_ema.load_state_dict(G.state_dict())
+    ema_decay = 0.999
+
+    # Spectral normalization on D
     if args.sn:
         D = apply_spectral_norm(D)
 
-    # Multi-GPU (DataParallel) support — matches your Slurm scripts
+    # Multi-GPU for G and D
     if args.gpus and args.gpus > 1 and device.type == "cuda":
         G = torch.nn.DataParallel(G)
         D = torch.nn.DataParallel(D)
+        # G_ema stays single-GPU for saving / generation
 
     print('Model loaded.')
 
-    # Loss & optimizers (BCELoss because D outputs sigmoid)
-    criterion = nn.BCELoss()
-    g_lr = args.lr if args.g_lr is None else args.g_lr   # TTUR-ready knobs
+    # Optimizers (TTUR-ready)
+    g_lr = args.lr if args.g_lr is None else args.g_lr
     d_lr = args.lr if args.d_lr is None else args.d_lr
     G_optimizer = optim.Adam(G.parameters(), lr=g_lr, betas=(0.5, 0.999))
     D_optimizer = optim.Adam(D.parameters(), lr=d_lr, betas=(0.5, 0.999))
 
-    # Optional schedulers (disabled by default)
+    # Optional schedulers
     if args.lr_decay < 1.0:
         g_sched = optim.lr_scheduler.ExponentialLR(G_optimizer, gamma=args.lr_decay)
         d_sched = optim.lr_scheduler.ExponentialLR(D_optimizer, gamma=args.lr_decay)
     else:
         g_sched = d_sched = None
 
+    # PR-divergence generator loss
+    pr_loss = PRLoss(lam=args.pr_lambda).to(device)
+
     # DiffAugment & ADA setup
     ada_state = None
     if args.ada:
-        # ADA starts from p=0 and adapts during training
-        ada_state = ADAState(p_init=0.0, target=args.ada_target, kimg=args.ada_kimg, interval=args.ada_interval)
+        ada_state = ADAState(p_init=0.0, target=args.ada_target,
+                             kimg=args.ada_kimg, interval=args.ada_interval)
         current_p = 0.0
     else:
-        # Fixed p from --diffaug_p
         current_p = args.diffaug_p
 
     augment_fn = build_diffaugment(args.diffaug, p=current_p) if args.diffaug.strip() else None
@@ -167,18 +185,27 @@ def main():
                     current_p = new_p
                     augment_fn = build_diffaugment(args.diffaug, p=current_p)
 
-            # Standard GAN alternating updates: D then G
+            # D step (Chi^2 f-GAN + R1 + DiffAug)
             d_loss = D_train(
-                x, G, D, D_optimizer, criterion, device,
+                x, G, D, D_optimizer, device,
                 augment_fn=augment_fn, ada_state=ada_state,
                 r1_gamma=args.r1_gamma,
-                label_smoothing=args.label_smoothing,
                 instance_noise_std=args.instance_noise_std
             )
+
+            # G step (PR-divergence)
             g_loss = G_train(
-                x, G, D, G_optimizer, criterion, device,
-                augment_fn=augment_fn
+                x, G, D, G_optimizer, device,
+                augment_fn=augment_fn, pr_loss=pr_loss
             )
+
+            # EMA update: G_ema = ema_decay * G_ema + (1 - ema_decay) * G
+            with torch.no_grad():
+                g_params = G.module.parameters() if hasattr(G, "module") else G.parameters()
+                ema_params = G_ema.parameters()
+                for p_ema, p in zip(ema_params, g_params):
+                    p_ema.mul_(ema_decay).add_(p.data, alpha=1.0 - ema_decay)
+
             pbar.set_postfix({
                 'D_loss': f"{d_loss:.3f}",
                 'G_loss': f"{g_loss:.3f}",
@@ -192,7 +219,11 @@ def main():
 
         # Save checkpoints periodically and at the end
         if epoch % 10 == 0 or epoch == n_epoch:
-            save_models(G, D, 'checkpoints')
+            ckpt_dir = 'checkpoints'
+            save_models(G, D, ckpt_dir)
+            # Save EMA generator
+            os.makedirs(ckpt_dir, exist_ok=True)
+            torch.save(G_ema.state_dict(), os.path.join(ckpt_dir, 'G_ema.pth'))
 
     print('Training done.')
 
